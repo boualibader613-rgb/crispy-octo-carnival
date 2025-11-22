@@ -1,0 +1,108 @@
+name: RDP - Private (Tailscale)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp-private:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+
+    steps:
+      - name: Enable RDP + Firewall
+        shell: powershell
+        run: |
+          Write-Host "=== Enable RDP ==="
+
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+
+          try {
+            netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          } catch {
+            Write-Host "No rule to delete"
+          }
+
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+
+          Restart-Service TermService -Force
+
+      - name: Performance
+        shell: powershell
+        run: |
+          powercfg /hibernate off
+          powercfg -change -standby-timeout-ac 0
+          powercfg -change -monitor-timeout-ac 0
+
+      - name: Create RDP User (MyRDP) + Password visible
+        shell: powershell
+        env:
+          USERNAME: MyRDP
+        run: |
+          Add-Type -AssemblyName System.Security
+          $chars = [char[]](33..126)
+          $password = -join (1..16 | ForEach-Object { $chars | Get-Random })
+
+          echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
+
+          $sec = ConvertTo-SecureString $password -AsPlainText -Force
+
+          if (-not (Get-LocalUser -Name $env:USERNAME -ErrorAction SilentlyContinue)) {
+              New-LocalUser -Name $env:USERNAME -Password $sec -AccountNeverExpires
+          } else {
+              Set-LocalUser -Name $env:USERNAME -Password $sec
+          }
+
+          Add-LocalGroupMember -Group "Administrators" -Member $env:USERNAME
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:USERNAME
+
+      - name: Install Chocolatey + Programs
+        shell: powershell
+        run: |
+          Set-ExecutionPolicy Bypass -Scope Process -Force
+          iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
+
+          choco install googlechrome -y --no-progress
+          choco install python -y --no-progress
+          choco install nodejs -y --no-progress
+          choco install ffmpeg -y --no-progress
+
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $path = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest $url -OutFile $path
+          Start-Process msiexec.exe -ArgumentList "/i `"$path`" /quiet /norestart" -Wait
+          Remove-Item $path -Force
+
+      - name: Connect to Tailscale
+        shell: powershell
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=$env:TAILSCALE_AUTH_KEY --hostname=private-rdp-$env:GITHUB_RUN_ID
+
+          Start-Sleep -Seconds 5
+          $ip = (& "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4).Trim()
+          echo "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+
+      - name: Show RDP Info (IP + Password)
+        shell: powershell
+        run: |
+          Write-Host "`n========================="
+          Write-Host "      RDP CONNECT INFO"
+          Write-Host "========================="
+          Write-Host "IP Address : $env:TAILSCALE_IP"
+          Write-Host "Username   : MyRDP"
+          Write-Host "Password   : $env:RDP_PASSWORD"
+          Write-Host "=========================`n"
+
+      - name: Keep Alive
+        shell: powershell
+        run: |
+          while ($true) {
+            Write-Host "RDP Running... $(Get-Date)"
+            Start-Sleep -Seconds 300
+          }
